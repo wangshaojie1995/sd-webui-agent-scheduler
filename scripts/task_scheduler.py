@@ -1,6 +1,5 @@
 import os
 import json
-import platform
 import gradio as gr
 from PIL import Image
 from uuid import uuid4
@@ -23,7 +22,7 @@ from modules.generation_parameters_copypaste import (
 )
 
 from agent_scheduler.task_runner import TaskRunner, get_instance
-from agent_scheduler.helpers import log, compare_components_with_ids, get_components_by_ids
+from agent_scheduler.helpers import log, compare_components_with_ids, get_components_by_ids, is_macos
 from agent_scheduler.db import init as init_db, task_manager, TaskStatus
 from agent_scheduler.api import regsiter_apis
 
@@ -42,9 +41,10 @@ ui_placement_append_to_main = "Append to main UI"
 placement_under_generate = "Under Generate button"
 placement_between_prompt_and_generate = "Between Prompt and Generate button"
 
+completion_action_choices = ["Do nothing", "Shut down", "Restart", "Sleep", "Hibernate", "Stop webui"]
+
 task_filter_choices = ["All", "Bookmarked", "Done", "Failed", "Interrupted"]
 
-is_macos = platform.system() == "Darwin"
 enqueue_key_modifiers = [
     "Command" if is_macos else "Ctrl",
     "Control" if is_macos else "Alt",
@@ -90,25 +90,32 @@ class Script(scripts.Script):
 
     def after_component(self, component, **_kwargs):
         generate_id = "txt2img_generate" if self.is_txt2img else "img2img_generate"
+        generate_box = "txt2img_generate_box" if self.is_txt2img else "img2img_generate_box"
+        actions_column_id = "txt2img_actions_column" if self.is_txt2img else "img2img_actions_column"
         neg_id = "txt2img_neg_prompt" if self.is_txt2img else "img2img_neg_prompt"
+        toprow_id = "txt2img_toprow" if self.is_txt2img else "img2img_toprow"
+
+        def add_enqueue_row(elem_id):
+            parent = component.parent
+            while parent is not None:
+                if parent.elem_id == elem_id:
+                    self.add_enqueue_button()
+                    component.parent.children.pop()
+                    parent.add(self.enqueue_row)
+                    break
+                parent = parent.parent
 
         if component.elem_id == generate_id:
             self.generate_button = component
-            if getattr(shared.opts, "queue_button_placement", placement_under_generate) == placement_under_generate:
-                self.add_enqueue_button()
-                component.parent.children.pop()
-                component.parent.parent.add(self.enqueue_row)
-            return
-
-        if (
-            component.elem_id == neg_id
-            and getattr(shared.opts, "queue_button_placement", placement_under_generate)
-            == placement_between_prompt_and_generate
-        ):
-            toprow = component.parent.parent.parent.parent.parent
-            self.add_enqueue_button()
-            component.parent.children.pop()
-            toprow.add(self.enqueue_row)
+            if getattr(shared.opts, "compact_prompt_box", False):
+                add_enqueue_row(generate_box)
+            else:
+                if getattr(shared.opts, "queue_button_placement", placement_under_generate) == placement_under_generate:
+                    add_enqueue_row(actions_column_id)
+        elif component.elem_id == neg_id:
+            if not getattr(shared.opts, "compact_prompt_box", False):
+                if getattr(shared.opts, "queue_button_placement", placement_under_generate) == placement_between_prompt_and_generate:
+                    add_enqueue_row(toprow_id)
 
     def on_app_started(self, block):
         if self.generate_button is not None:
@@ -403,6 +410,17 @@ def on_ui_tab(**_kwargs):
                                 elem_id="agent_scheduler_action_clear_queue",
                                 variant="stop",
                             )
+                            gr.Button(
+                                "Export",
+                                elem_id="agent_scheduler_action_export",
+                                variant="secondary",
+                            )
+                            gr.Button(
+                                "Import",
+                                elem_id="agent_scheduler_action_import",
+                                variant="secondary",
+                            )
+                            gr.HTML(f'<input type="file" id="agent_scheduler_import_file" style="display: none" accept="application/json" />')
 
                             with gr.Row(elem_classes=["agent_scheduler_filter_container", "flex-row", "ml-auto"]):
                                 gr.Textbox(
@@ -725,6 +743,18 @@ def on_ui_settings():
             enqueue_keyboard_shortcut_ui,
             {
                 "interactive": False,
+            },
+            section=section,
+        ),
+    )
+    shared.opts.add_option(
+        "queue_completion_action",
+        shared.OptionInfo(
+            "Do nothing",
+            "Action after queue completion",
+            gr.Radio,
+            lambda: {
+                "choices": completion_action_choices,
             },
             section=section,
         ),

@@ -1,7 +1,7 @@
 import {
   CellClassParams,
   CellClickedEvent,
-  Grid,
+  createGrid,
   GridApi,
   GridOptions,
   ICellRendererParams,
@@ -54,6 +54,7 @@ declare global {
   function onUiLoaded(callback: () => void): void;
   function notify(response: ResponseStatus): void;
   function submit(...args: any[]): any[];
+  function submit_txt2img(...args: any[]): any[];
   function submit_img2img(...args: any[]): any[];
   function submit_enqueue(...args: any[]): any[];
   function submit_enqueue_img2img(...args: any[]): any[];
@@ -105,25 +106,7 @@ const sharedGridOptions: GridOptions<Task> = {
       cellClass: ({ data }: CellClassParams<Task, string>) => {
         if (data == null) return;
 
-        const classes = ['cursor-pointer'];
-        switch (data.status) {
-          case 'pending':
-            classes.push('task-pending');
-            break;
-          case 'running':
-            classes.push('task-running');
-            break;
-          case 'done':
-            classes.push('task-done');
-            break;
-          case 'failed':
-            classes.push('task-failed');
-            break;
-          case 'interrupted':
-            classes.push('task-interrupted');
-            break;
-        }
-        return classes;
+        return ['cursor-pointer', `task-${data.status}`];
       },
     },
     {
@@ -259,7 +242,6 @@ const sharedGridOptions: GridOptions<Task> = {
   pagination: true,
   paginationAutoPageSize: true,
   suppressCopyRowsToClipboard: true,
-  suppressRowTransform: true,
   enableBrowserTooltips: true,
 };
 
@@ -281,6 +263,18 @@ function initSearchInput(selector: string) {
 
   return searchInput;
 }
+
+// function initImport(selector: string) {
+//   const importContainer = gradioApp().querySelector<HTMLDivElement>(selector);
+//   if (importContainer == null) {
+//     throw new Error(`Import container '${selector}' not found.`);
+//   }
+//   const importInput = importContainer.getElementsByTagName('input')[0];
+//   if (importInput == null) {
+//     throw new Error('Import input not found.');
+//   }
+//   return importInput;
+// }
 
 async function notify(response: ResponseStatus) {
   if (notyf == null) {
@@ -342,9 +336,9 @@ function showTaskProgress(task_id: string, type: string | undefined, callback: (
   // monkey patch randomId to return task_id, then call submit to trigger progress
   window.randomId = () => task_id;
   if (type === 'txt2img') {
-    window.submit();
+    submit();
   } else if (type === 'img2img') {
-    window.submit_img2img();
+    submit_img2img();
   }
   window.randomId = window.origRandomId;
 }
@@ -413,8 +407,8 @@ function initQueueHandler() {
   };
 
   // detect queue button placement
-  const interrogateCol = gradioApp().querySelector<HTMLDivElement>('.interrogate-col')!;
-  if (interrogateCol.childElementCount > 2) {
+  const interrogateCol = gradioApp().querySelector<HTMLDivElement>('.interrogate-col');
+  if (interrogateCol != null && interrogateCol.childElementCount > 2) {
     interrogateCol.classList.add('has-queue-button');
   }
 
@@ -588,6 +582,48 @@ function initPendingTab() {
     if (confirm('Are you sure you want to clear the queue?')) {
       store.clearQueue().then(notify);
     }
+  });
+
+  const importButton = gradioApp().querySelector<HTMLButtonElement>(
+    '#agent_scheduler_action_import'
+  )!;
+  const importInput = gradioApp().querySelector<HTMLInputElement>('#agent_scheduler_import_file')!;
+
+  importButton.addEventListener('click', () => {
+    importInput.click();
+  });
+  importInput.addEventListener('change', e => {
+    if (e.target === null) return;
+
+    const files = importInput.files;
+    if (files == null || files.length === 0) return;
+
+    const file = files[0];
+    const reader = new FileReader();
+    reader.onload = () => {
+      const data = reader.result as string;
+      store
+        .importQueue(data)
+        .then(notify)
+        .then(() => {
+          importInput.value = '';
+          store.refresh();
+        });
+    };
+    reader.readAsText(file);
+  });
+
+  const exportButton = gradioApp().querySelector<HTMLButtonElement>(
+    '#agent_scheduler_action_export'
+  )!;
+  exportButton.addEventListener('click', () => {
+    store.exportQueue().then(data => {
+      const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(data));
+      const dlAnchorElem = document.createElement('a');
+      dlAnchorElem.setAttribute('href', dataStr);
+      dlAnchorElem.setAttribute('download', `agent-scheduler-${Date.now()}.json`);
+      dlAnchorElem.click();
+    });
   });
 
   // watch for queue status change
@@ -776,33 +812,33 @@ function initPendingTab() {
         },
       },
     ],
-    onColumnMoved: ({ columnApi }) => {
-      const colState = columnApi.getColumnState();
+    onColumnMoved: ({ api }) => {
+      const colState = api.getColumnState();
       const colStateStr = JSON.stringify(colState);
       localStorage.setItem('agent_scheduler:queue_col_state', colStateStr);
     },
-    onSortChanged: ({ columnApi }) => {
-      const colState = columnApi.getColumnState();
+    onSortChanged: ({ api }) => {
+      const colState = api.getColumnState();
       const colStateStr = JSON.stringify(colState);
       localStorage.setItem('agent_scheduler:queue_col_state', colStateStr);
     },
-    onColumnResized: ({ columnApi }) => {
-      const colState = columnApi.getColumnState();
+    onColumnResized: ({ api }) => {
+      const colState = api.getColumnState();
       const colStateStr = JSON.stringify(colState);
       localStorage.setItem('agent_scheduler:queue_col_state', colStateStr);
     },
-    onGridReady: ({ api, columnApi }) => {
+    onGridReady: ({ api }) => {
       // init quick search input
       const searchInput = initSearchInput('#agent_scheduler_action_search');
       searchInput.addEventListener(
         'keyup',
         debounce(function () {
-          api.setQuickFilter(this.value);
+          api.updateGridOptions({ quickFilterText: this.value });
         }, 200)
       );
 
       const updateRowData = (state: ReturnType<typeof store.getState>) => {
-        api.setRowData(state.pending_tasks);
+        api.updateGridOptions({ rowData: state.pending_tasks });
 
         if (state.current_task_id != null) {
           const node = api.getRowNode(state.current_task_id);
@@ -812,7 +848,7 @@ function initPendingTab() {
         }
 
         api.clearFocusedCell();
-        columnApi.autoSizeAllColumns();
+        api.autoSizeAllColumns();
       };
       store.subscribe(updateRowData);
       updateRowData(store.getState());
@@ -821,7 +857,7 @@ function initPendingTab() {
       const colStateStr = localStorage.getItem('agent_scheduler:queue_col_state');
       if (colStateStr != null) {
         const colState = JSON.parse(colStateStr);
-        columnApi.applyColumnState({ state: colState, applyOrder: true });
+        api.applyColumnState({ state: colState, applyOrder: true });
       }
     },
     onRowDragEnter: ({ api, y }) => highlightRow(api, y),
@@ -911,7 +947,7 @@ function initPendingTab() {
     }
   }
 
-  new Grid(eGridDiv, gridOptions);
+  createGrid(eGridDiv, gridOptions);
 }
 
 function initHistoryTab() {
@@ -1066,35 +1102,35 @@ function initHistoryTab() {
     ],
     rowSelection: 'single',
     suppressRowDeselection: true,
-    onColumnMoved: ({ columnApi }) => {
-      const colState = columnApi.getColumnState();
+    onColumnMoved: ({ api }) => {
+      const colState = api.getColumnState();
       const colStateStr = JSON.stringify(colState);
       localStorage.setItem('agent_scheduler:history_col_state', colStateStr);
     },
-    onSortChanged: ({ columnApi }) => {
-      const colState = columnApi.getColumnState();
+    onSortChanged: ({ api }) => {
+      const colState = api.getColumnState();
       const colStateStr = JSON.stringify(colState);
       localStorage.setItem('agent_scheduler:history_col_state', colStateStr);
     },
-    onColumnResized: ({ columnApi }) => {
-      const colState = columnApi.getColumnState();
+    onColumnResized: ({ api }) => {
+      const colState = api.getColumnState();
       const colStateStr = JSON.stringify(colState);
       localStorage.setItem('agent_scheduler:history_col_state', colStateStr);
     },
-    onGridReady: ({ api, columnApi }) => {
+    onGridReady: ({ api }) => {
       // init quick search input
       const searchInput = initSearchInput('#agent_scheduler_action_search_history');
       searchInput.addEventListener(
         'keyup',
         debounce(function () {
-          api.setQuickFilter(this.value);
+          api.updateGridOptions({ quickFilterText: this.value });
         }, 200)
       );
 
       const updateRowData = (state: ReturnType<typeof store.getState>) => {
-        api.setRowData(state.tasks);
+        api.updateGridOptions({ rowData: state.tasks });
         api.clearFocusedCell();
-        columnApi.autoSizeAllColumns();
+        api.autoSizeAllColumns();
       };
       store.subscribe(updateRowData);
       updateRowData(store.getState());
@@ -1103,7 +1139,7 @@ function initHistoryTab() {
       const colStateStr = localStorage.getItem('agent_scheduler:history_col_state');
       if (colStateStr != null) {
         const colState = JSON.parse(colStateStr);
-        columnApi.applyColumnState({ state: colState, applyOrder: true });
+        api.applyColumnState({ state: colState, applyOrder: true });
       }
     },
     onSelectionChanged: ({ api }) => {
@@ -1139,7 +1175,7 @@ function initHistoryTab() {
     }
   }
 
-  new Grid(eGridDiv, gridOptions);
+  createGrid(eGridDiv, gridOptions);
 }
 
 let agentSchedulerInitialized = false;

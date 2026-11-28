@@ -1,5 +1,7 @@
 import os
+import ctypes
 import json
+import subprocess
 import time
 import traceback
 import threading
@@ -27,6 +29,9 @@ from .helpers import (
     detect_control_net,
     get_component_by_elem_id,
     get_dict_attribute,
+    is_windows,
+    is_macos,
+    _exit,
 )
 from .task_helpers import (
     encode_image_to_base64,
@@ -188,7 +193,7 @@ class TaskRunner:
             deserialize_img2img_image_args(named_args)
 
         # loop through script_args and deserialize images
-        script_args = deserialize_script_args(script_args)
+        script_args = deserialize_script_args(script_args, self.UiControlNetUnit)
 
         return (named_args, script_args)
 
@@ -270,7 +275,7 @@ class TaskRunner:
     ):
         progress.add_task_to_queue(task_id)
 
-        vae = shared.opts.sd_vae
+        vae = getattr(shared.opts, "sd_vae", "Automatic")
 
         (params, script_args) = self.__serialize_ui_task_args(
             is_img2img, *args, checkpoint=checkpoint, vae=vae, request=request
@@ -404,6 +409,9 @@ class TaskRunner:
 
             task = get_next_task()
             if not task:
+                if not self.paused:
+                    time.sleep(1)
+                    self.__on_completed()
                 break
 
     def execute_pending_tasks_threading(self):
@@ -521,10 +529,64 @@ class TaskRunner:
             self.__run_callbacks("task_cleared")
 
     def __on_image_saved(self, data: script_callbacks.ImageSaveParams):
-        if data.filename.startswith(data.p.outpath_grids):
+        if self.current_task_id is None:
+            return
+
+        outpath_grids = shared.opts.outdir_grids or shared.opts.outdir_txt2img_grids
+        if data.filename.startswith(outpath_grids):
             self.__saved_images_path.insert(0, data.filename)
         else:
             self.__saved_images_path.append(data.filename)
+    
+    def __on_completed(self):
+        action = getattr(shared.opts, "queue_completion_action", "Do nothing")
+
+        if action == "Do nothing":
+            return
+
+        command = None
+        if action == "Shut down":
+            log.info("[AgentScheduler] Shutting down...")
+            if is_windows:
+                command = ["shutdown", "/s", "/hybrid", "/t", "0"]
+            elif is_macos:
+                command = ["osascript", "-e", 'tell application "Finder" to shut down']
+            else:
+                command = ["systemctl", "poweroff"]
+        elif action == "Restart":
+            log.info("[AgentScheduler] Restarting...")
+            if is_windows:
+                command = ["shutdown", "/r", "/t", "0"]
+            elif is_macos:
+                command = ["osascript", "-e", 'tell application "Finder" to restart']
+            else:
+                command = ["systemctl", "reboot"]
+        elif action == "Sleep":
+            log.info("[AgentScheduler] Sleeping...")
+            if is_windows:
+                if not ctypes.windll.PowrProf.SetSuspendState(False, False, False):
+                    print(f"Couldn't sleep: {ctypes.GetLastError()}")
+            elif is_macos:
+                command = ["osascript", "-e", 'tell application "Finder" to sleep']
+            else:
+                command = ["sh", "-c", 'systemctl hybrid-sleep || (echo "Couldn\'t hybrid sleep, will try to suspend instead: $?"; systemctl suspend)']
+        elif action == "Hibernate":
+            log.info("[AgentScheduler] Hibernating...")
+            if is_windows:
+                command = ["shutdown", "/h"]
+            elif is_macos:
+                command = ["osascript", "-e", 'tell application "Finder" to sleep']
+            else:
+                command = ["systemctl", "hibernate"]
+        elif action == "Stop webui":
+            log.info("[AgentScheduler] Stopping webui...")
+            _exit(0)
+
+        if command:
+            subprocess.Popen(command)
+
+        if action in {"Shut down", "Restart"}:
+            _exit(0)
 
     def on_task_registered(self, callback: Callable):
         """Callback when a task is registered

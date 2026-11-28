@@ -12,11 +12,9 @@ from PIL import Image, ImageOps, ImageChops, ImageEnhance, ImageFilter, PngImage
 from numpy import ndarray
 from torch import Tensor
 
-from modules import sd_samplers, scripts, shared, sd_vae, images
+from modules import sd_samplers, scripts, shared, sd_vae, images, txt2img, img2img
 from modules.generation_parameters_copypaste import create_override_settings_dict
 from modules.sd_models import CheckpointInfo, get_closet_checkpoint_match
-from modules.txt2img import txt2img
-from modules.img2img import img2img
 from modules.api.models import (
     StableDiffusionTxt2ImgProcessingAPI,
     StableDiffusionImg2ImgProcessingAPI,
@@ -181,69 +179,11 @@ def serialize_controlnet_args(cnet_unit):
 
 
 def deserialize_controlnet_args(args: Dict):
-    new_args = {}
-    for k, v in args.items():
-        if k == "image" and isinstance(v, dict) and v.get("image", None) is not None:
-            new_args["image"] = {
-                "image": deserialize_image(v["image"]),
-                "mask": deserialize_image(v["mask"]) if v.get("mask", None) is not None else None,
-            }
-        elif isinstance(v, dict) and v.get("cls", None) in [
-            "Image",
-            "ndarray",
-            "Tensor",
-        ]:
-            new_args["image"] = {"image": deserialize_image(v), "mask": None}
-        elif k != "is_cnet":
-            new_args[k] = v
+    new_args = args.copy()
+    new_args.pop("is_cnet", None)
+    new_args.pop("is_ui", None)
 
     return new_args
-
-
-def recursively_serialize(obj):
-    """
-    Recursively serialize an object to JSON
-    """
-
-    # dict
-    if isinstance(obj, dict):
-        new_obj = {}
-        for k, v in obj.items():
-            assert k not in new_obj, "Cannot serialize recursive dict"
-            new_obj[k] = recursively_serialize(v)
-        return new_obj
-    # list
-    elif isinstance(obj, list):
-        new_obj = []
-        for v in obj:
-            assert v is not obj, "Cannot serialize recursive list"
-            new_obj.append(recursively_serialize(v))
-        return new_obj
-    # controlnet
-    elif type(obj).__name__ == "UiControlNetUnit":
-        return serialize_controlnet_args(obj)
-    # image or tensor or ndarray
-    elif isinstance(obj, (Image.Image, Tensor, ndarray)):
-        return serialize_image(obj)
-    else:
-        return obj
-
-
-def recursively_deserialize(obj):
-    """
-    Recursively deserialize an object from JSON
-    """
-
-    if isinstance(obj, list):
-        return [recursively_deserialize(v) for v in obj]
-    elif isinstance(obj, dict) and "cls" in obj:
-        return deserialize_image(obj)
-    if isinstance(obj, dict) and not obj.get("is_cnet", False):
-        return {k: recursively_deserialize(v) for k, v in obj.items()}
-    elif isinstance(obj, dict) and obj.get("is_cnet", False):
-        return deserialize_controlnet_args(obj)
-    else:
-        return deserialize_image(obj)
 
 
 def serialize_script_args(script_args: List):
@@ -255,11 +195,31 @@ def serialize_script_args(script_args: List):
     return zlib.compress(pickle.dumps(script_args))
 
 
-def deserialize_script_args(script_args: Union[bytes, List]):
-    if type(script_args) is list:
-        return recursively_deserialize(script_args)
+def deserialize_script_args(script_args: Union[bytes, List], UiControlNetUnit = None):
+    if type(script_args) is bytes:
+        script_args = pickle.loads(zlib.decompress(script_args))
 
-    return pickle.loads(zlib.decompress(script_args))
+    for i, a in enumerate(script_args):
+        if isinstance(a, dict) and a.get("is_cnet", False):
+            unit = deserialize_controlnet_args(a)
+            skip_controlnet = False
+            if UiControlNetUnit is not None:
+                u = UiControlNetUnit()
+                for k, v in unit.items():
+                    if isinstance(getattr(u, k, None), Enum):
+                        # check if v is a valid enum value
+                        enum_obj: Enum= getattr(u, k)
+                        if v not in [e.value for e in enum_obj.__class__]:
+                            log.error(f"Invalid enum value {v} for {k} encountered, valid value is {enum_obj.__class__}")
+                            skip_controlnet = True
+                            break
+                        unit[k] = type(getattr(u, k))(v)
+                if not skip_controlnet: # valid 
+                    unit = UiControlNetUnit(**unit)
+            if not skip_controlnet: # valid
+                script_args[i] = unit
+
+    return script_args
 
 
 def map_controlnet_args_to_api_task_args(args: Dict):
@@ -279,18 +239,19 @@ def map_controlnet_args_to_api_task_args(args: Dict):
 
 
 def map_ui_task_args_list_to_named_args(args: List, is_img2img: bool):
-    args_name = []
-    if is_img2img:
-        args_name = inspect.getfullargspec(img2img).args
-    else:
-        args_name = inspect.getfullargspec(txt2img).args
+    fn = (
+        getattr(img2img, "img2img_create_processing", img2img.img2img)
+        if is_img2img
+        else getattr(txt2img, "txt2img_create_processing", txt2img.txt2img)
+    )
+    arg_names = inspect.getfullargspec(fn).args
 
     # SD WebUI 1.5.0 has new request arg
-    if "request" in args_name:
-        args.insert(args_name.index("request"), None)
+    if "request" in arg_names:
+        args.insert(arg_names.index("request"), None)
 
-    named_args = dict(zip(args_name, args[0 : len(args_name)]))
-    script_args = args[len(args_name) :]
+    named_args = dict(zip(arg_names, args[0 : len(arg_names)]))
+    script_args = args[len(arg_names) :]
 
     override_settings_texts: List[str] = named_args.get("override_settings_texts", [])
     # add clip_skip if not exist in args (vlad fork has this arg)
@@ -315,11 +276,12 @@ def map_ui_task_args_list_to_named_args(args: List, is_img2img: bool):
 
 
 def map_named_args_to_ui_task_args_list(named_args: Dict, script_args: List, is_img2img: bool):
-    args_name = []
-    if is_img2img:
-        args_name = inspect.getfullargspec(img2img).args
-    else:
-        args_name = inspect.getfullargspec(txt2img).args
+    fn = (
+        getattr(img2img, "img2img_create_processing", img2img.img2img)
+        if is_img2img
+        else getattr(txt2img, "txt2img_create_processing", txt2img.txt2img)
+    )
+    arg_names = inspect.getfullargspec(fn).args
 
     sampler_name = named_args.get("sampler_name", None)
     if sampler_name is not None:
@@ -327,7 +289,7 @@ def map_named_args_to_ui_task_args_list(named_args: Dict, script_args: List, is_
         sampler_index = next((i for i, x in enumerate(available_samplers) if x.name == sampler_name), 0)
         named_args["sampler_index"] = sampler_index
 
-    args = [named_args.get(name, None) for name in args_name]
+    args = [named_args.get(name, None) for name in arg_names]
     args.extend(script_args)
 
     return args
@@ -480,7 +442,7 @@ def serialize_api_task_args(
 ) -> Dict:
     # handle named script args
     script_name = params.get("script_name", None)
-    if script_name is not None:
+    if script_name is not None and script_name != "":
         script = get_script_by_name(script_name, is_img2img)
         if script is None:
             raise Exception(f"Not found script {script_name}")
